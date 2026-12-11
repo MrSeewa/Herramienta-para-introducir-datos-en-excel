@@ -1,0 +1,13 @@
+# Entorno virtual y caché de Python
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Configuración local y archivos Excel con datos privados
+config.json
+reportes/
+*.xlsx
+
+# Archivos temporales locales
+.github/modernize/
