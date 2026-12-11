@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, ttk
@@ -19,7 +20,16 @@ from excel_manager import (
     obtener_ruta_mensual,
 )
 
-CONFIG_PATH = Path(__file__).resolve().parent / "config.json"
+
+def obtener_directorio_app() -> Path:
+    """Devuelve la carpeta junto al .exe (empaquetado) o junto a app.py (desarrollo)."""
+    if getattr(sys, "frozen", False):
+        return Path(sys.executable).resolve().parent
+    return Path(__file__).resolve().parent
+
+
+APP_DIR = obtener_directorio_app()
+CONFIG_PATH = APP_DIR / "config.json"
 
 
 def parsear_monto(texto: str) -> float:
@@ -361,7 +371,7 @@ class RegistroPagosApp(ctk.CTk):
     # Configuración persistente
     # ------------------------------------------------------------------
     def _cargar_carpeta_config(self) -> Path:
-        por_defecto = Path(__file__).resolve().parent / "reportes"
+        por_defecto = APP_DIR / "reportes"
         if not CONFIG_PATH.exists():
             return por_defecto
         try:

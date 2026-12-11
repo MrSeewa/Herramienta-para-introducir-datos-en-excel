@@ -9,5 +9,8 @@ config.json
 reportes/
 *.xlsx
 
-# Archivos temporales locales
+# Archivos temporales locales y compilados
 .github/modernize/
+build/
+dist/
+*.spec
