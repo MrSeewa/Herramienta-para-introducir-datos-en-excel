@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -13,11 +12,16 @@ import customtkinter as ctk
 
 from excel_manager import (
     MESES,
-    Pago,
-    cargar_pagos_excel,
+    VENDEDORES_HABITUALES,
+    Cobranza,
+    calcular_saldo,
+    calcular_vencimiento,
+    cargar_cobranzas_excel,
     detectar_periodo_desde_nombre,
-    guardar_pagos_excel,
+    esta_vencida,
+    guardar_cobranzas_excel,
     obtener_ruta_mensual,
+    parsear_monto_opcional,
 )
 
 
@@ -31,56 +35,43 @@ def obtener_directorio_app() -> Path:
 APP_DIR = obtener_directorio_app()
 CONFIG_PATH = APP_DIR / "config.json"
 
+PLAZOS_HABITUALES = ["30", "45", "60", "90", "Contado", "15", "120"]
 
-def parsear_monto(texto: str) -> float:
-    """Convierte distintos formatos de monto ($ 1.250,50 / 1250.50 / 1250,50) a float."""
-    limpio = texto.strip().replace("$", "").replace(" ", "")
+
+def parsear_monto_con_signo(texto: str, nombre_campo: str, permitir_vacio: bool = False) -> float:
+    limpio = texto.strip()
     if not limpio:
-        raise ValueError("Ingresa un monto.")
-
-    if not re.match(r"^-?[\d.,]+$", limpio):
-        raise ValueError("El monto solo debe contener números.")
-
-    # Detectar si usa coma o punto como separador decimal
-    if "," in limpio and "." in limpio:
-        if limpio.rfind(",") > limpio.rfind("."):
-            # Formato tipo 1.250,50
-            limpio = limpio.replace(".", "").replace(",", ".")
-        else:
-            # Formato tipo 1,250.50
-            limpio = limpio.replace(",", "")
-    elif "," in limpio:
-        partes = limpio.split(",")
-        if len(partes) == 2 and len(partes[1]) <= 2:
-            limpio = limpio.replace(",", ".")
-        else:
-            limpio = limpio.replace(",", "")
-
-    valor = float(limpio)
-    if valor < 0:
-        raise ValueError("El monto no puede ser negativo.")
-    return round(valor, 2)
+        if permitir_vacio:
+            return 0.0
+        raise ValueError(f"Ingresa un valor válido en {nombre_campo}.")
+    valor = parsear_monto_opcional(limpio)
+    if valor is None:
+        raise ValueError(f"{nombre_campo} solo debe contener números (puede llevar signo '-').")
+    return valor
 
 
-def formatear_moneda(valor: float) -> str:
-    return f"$ {valor:,.2f}"
+def formatear_pesos(valor: float) -> str:
+    entero = int(round(valor))
+    if entero < 0:
+        return f"-$ {abs(entero):,}"
+    return f"$ {entero:,}"
 
 
-class RegistroPagosApp(ctk.CTk):
+class RegistroCobranzasApp(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
 
         ctk.set_appearance_mode("light")
         ctk.set_default_color_theme("blue")
 
-        self.title("Registro de Pagos Mensual")
-        self.geometry("980x680")
-        self.minsize(860, 600)
+        self.title("Registro de Cobranzas - ALFAPRODUCTS")
+        self.geometry("1260x780")
+        self.minsize(1000, 680)
 
         ahora = datetime.now()
         self.carpeta_salida = self._cargar_carpeta_config()
         self.archivo_personalizado: Optional[Path] = None
-        self.pagos: List[Pago] = []
+        self.cobranzas: List[Cobranza] = []
         self.indice_edicion: Optional[int] = None
         self.cambios_sin_guardar = False
 
@@ -89,9 +80,12 @@ class RegistroPagosApp(ctk.CTk):
 
         self.var_mes = ctk.StringVar(value=self.mes_actual_nombre)
         self.var_anio = ctk.StringVar(value=self.anio_actual_str)
+        self.var_saldo_preview = ctk.StringVar(value="$ 0")
+        self.var_busqueda = ctk.StringVar(value="")
+        self.var_solo_pendientes = ctk.BooleanVar(value=False)
 
         self._construir_ui()
-        self._cargar_periodo_actual(confirmar_cambios=False)
+        self._cargar_periodo_actual()
 
         self.protocol("WM_DELETE_WINDOW", self._al_cerrar)
 
@@ -102,14 +96,14 @@ class RegistroPagosApp(ctk.CTk):
         self.grid_columnconfigure(0, weight=1)
         self.grid_rowconfigure(2, weight=1)
 
-        # 1. Barra superior: título + periodo + carpeta
+        # 1. Barra superior: título + periodo + acciones de archivo
         frame_top = ctk.CTkFrame(self, corner_radius=10)
-        frame_top.grid(row=0, column=0, padx=16, pady=(16, 8), sticky="ew")
+        frame_top.grid(row=0, column=0, padx=16, pady=(14, 6), sticky="ew")
         frame_top.grid_columnconfigure(1, weight=1)
 
         ctk.CTkLabel(
             frame_top,
-            text="Registro de Pagos",
+            text="Registro de Cobranzas",
             font=ctk.CTkFont(size=22, weight="bold"),
         ).grid(row=0, column=0, padx=16, pady=12, sticky="w")
 
@@ -123,10 +117,10 @@ class RegistroPagosApp(ctk.CTk):
             frame_periodo,
             values=MESES,
             variable=self.var_mes,
-            width=130,
+            width=125,
             command=self._al_cambiar_periodo,
         )
-        self.combo_mes.pack(side="left", padx=(0, 12))
+        self.combo_mes.pack(side="left", padx=(0, 10))
 
         anio_base = datetime.now().year
         anios = [str(a) for a in range(anio_base - 2, anio_base + 4)]
@@ -137,7 +131,7 @@ class RegistroPagosApp(ctk.CTk):
             frame_periodo,
             values=anios,
             variable=self.var_anio,
-            width=90,
+            width=85,
             command=self._al_cambiar_periodo,
         )
         self.combo_anio.pack(side="left", padx=(0, 12))
@@ -169,52 +163,127 @@ class RegistroPagosApp(ctk.CTk):
             command=self._seleccionar_carpeta,
         ).pack(side="left")
 
-        # 2. Formulario de carga
+        # 2. Formulario de carga (3 filas x 4 columnas)
         frame_form = ctk.CTkFrame(self, corner_radius=10)
-        frame_form.grid(row=1, column=0, padx=16, pady=8, sticky="ew")
+        frame_form.grid(row=1, column=0, padx=16, pady=6, sticky="ew")
         for col in range(4):
-            frame_form.grid_columnconfigure(col, weight=1 if col != 3 else 0)
+            frame_form.grid_columnconfigure(col, weight=1)
 
-        ctk.CTkLabel(frame_form, text="CONCEPTO", font=ctk.CTkFont(size=12, weight="bold")).grid(
-            row=0, column=0, padx=(14, 6), pady=(12, 2), sticky="w"
+        def crear_label(fila: int, col: int, texto: str, color: str = "#1F2937") -> None:
+            pad_l = 14 if col == 0 else 6
+            pad_r = 14 if col == 3 else 6
+            ctk.CTkLabel(
+                frame_form,
+                text=texto,
+                font=ctk.CTkFont(size=11, weight="bold"),
+                text_color=color,
+            ).grid(row=fila, column=col, padx=(pad_l, pad_r), pady=(8, 2), sticky="w")
+
+        def crear_entry(fila: int, col: int, placeholder: str) -> ctk.CTkEntry:
+            pad_l = 14 if col == 0 else 6
+            pad_r = 14 if col == 3 else 6
+            entry = ctk.CTkEntry(frame_form, placeholder_text=placeholder, height=32)
+            entry.grid(row=fila, column=col, padx=(pad_l, pad_r), pady=(0, 4), sticky="ew")
+            return entry
+
+        # Fila 1: Datos de factura
+        crear_label(0, 0, "N° FACTURA")
+        self.entry_nro_factura = crear_entry(1, 0, "Ej. 2327 o N/C 116")
+
+        crear_label(0, 1, "FECHA")
+        self.entry_fecha = crear_entry(1, 1, "DD-MM-AAAA (o NULA)")
+
+        crear_label(0, 2, "CLIENTE")
+        self.entry_cliente = crear_entry(1, 2, "Nombre / Razón social")
+
+        crear_label(0, 3, "VENDEDOR")
+        self.combo_vendedor = ctk.CTkComboBox(
+            frame_form,
+            values=VENDEDORES_HABITUALES,
+            height=32,
         )
-        ctk.CTkLabel(frame_form, text="DESTINO", font=ctk.CTkFont(size=12, weight="bold")).grid(
-            row=0, column=1, padx=6, pady=(12, 2), sticky="w"
+        self.combo_vendedor.set("")
+        self.combo_vendedor.grid(row=1, column=3, padx=(6, 14), pady=(0, 4), sticky="ew")
+
+        # Fila 2: Monto, plazos y despacho
+        crear_label(2, 0, "MONTO $")
+        self.entry_monto = crear_entry(3, 0, "Ej. 228034 (o negativo N/C)")
+
+        crear_label(2, 1, "PLAZO PAGO (DÍAS)")
+        self.combo_plazo = ctk.CTkComboBox(
+            frame_form,
+            values=PLAZOS_HABITUALES,
+            height=32,
+            command=lambda _v: self._sugerir_vencimiento(),
         )
-        ctk.CTkLabel(frame_form, text="DETALLES", font=ctk.CTkFont(size=12, weight="bold")).grid(
-            row=0, column=2, padx=6, pady=(12, 2), sticky="w"
+        self.combo_plazo.set("")
+        self.combo_plazo.grid(row=3, column=1, padx=6, pady=(0, 4), sticky="ew")
+
+        crear_label(2, 2, "VENCIMIENTO")
+        self.entry_vencimiento = crear_entry(3, 2, "Auto o DD-MM-AAAA")
+
+        crear_label(2, 3, "DESPACHO Y/O RECEPCIÓN")
+        self.entry_despacho = crear_entry(3, 3, "Transporte, guía, RUT...")
+
+        # Fila 3: Pago, canje/NC y saldo calculado
+        crear_label(4, 0, "PAGADO EL (FECHA)")
+        self.entry_fecha_pago = crear_entry(5, 0, "DD-MM-AAAA (opcional)")
+
+        crear_label(4, 1, "MONTO PAGADO (EN NEGATIVO)")
+        self.entry_monto_pagado = crear_entry(5, 1, "Ej. -210000")
+
+        crear_label(4, 2, "CANJE O N C (EN NEGATIVO)")
+        self.entry_canje_nc = crear_entry(5, 2, "Ej. -48516 o texto")
+
+        crear_label(4, 3, "SALDO (MONTO + PAGADO + CANJE)", color="#1F4E78")
+        self.entry_saldo = ctk.CTkEntry(
+            frame_form,
+            textvariable=self.var_saldo_preview,
+            height=32,
+            state="disabled",
+            fg_color="#E8EEF7",
+            text_color="#1F4E78",
+            font=ctk.CTkFont(size=13, weight="bold"),
         )
-        ctk.CTkLabel(frame_form, text="MONTO", font=ctk.CTkFont(size=12, weight="bold")).grid(
-            row=0, column=3, padx=(6, 14), pady=(12, 2), sticky="w"
-        )
+        self.entry_saldo.grid(row=5, column=3, padx=(6, 14), pady=(0, 4), sticky="ew")
 
-        self.entry_concepto = ctk.CTkEntry(frame_form, placeholder_text="Ej. Pago de luz")
-        self.entry_concepto.grid(row=1, column=0, padx=(14, 6), pady=(0, 10), sticky="ew")
+        # Auto-cálculos en vivo
+        self.entry_fecha.bind("<FocusOut>", lambda _e: self._sugerir_vencimiento())
+        self.combo_plazo.bind("<FocusOut>", lambda _e: self._sugerir_vencimiento())
+        self.combo_plazo.bind("<KeyRelease>", lambda _e: self._sugerir_vencimiento())
 
-        self.entry_destino = ctk.CTkEntry(frame_form, placeholder_text="Ej. Proveedor / Empresa")
-        self.entry_destino.grid(row=1, column=1, padx=6, pady=(0, 10), sticky="ew")
-
-        self.entry_detalles = ctk.CTkEntry(frame_form, placeholder_text="Ej. Factura N° 00123")
-        self.entry_detalles.grid(row=1, column=2, padx=6, pady=(0, 10), sticky="ew")
-
-        self.entry_monto = ctk.CTkEntry(frame_form, width=140, placeholder_text="0.00")
-        self.entry_monto.grid(row=1, column=3, padx=(6, 14), pady=(0, 10), sticky="ew")
+        for campo_num in (self.entry_monto, self.entry_monto_pagado, self.entry_canje_nc):
+            campo_num.bind("<KeyRelease>", lambda _e: self._actualizar_preview_saldo())
 
         # Navegación rápida con Enter
-        self.entry_concepto.bind("<Return>", lambda _e: self.entry_destino.focus_set())
-        self.entry_destino.bind("<Return>", lambda _e: self.entry_detalles.focus_set())
-        self.entry_detalles.bind("<Return>", lambda _e: self.entry_monto.focus_set())
-        self.entry_monto.bind("<Return>", lambda _e: self._agregar_o_actualizar_pago())
+        orden_campos = [
+            self.entry_nro_factura,
+            self.entry_fecha,
+            self.entry_cliente,
+            self.combo_vendedor,
+            self.entry_monto,
+            self.combo_plazo,
+            self.entry_vencimiento,
+            self.entry_despacho,
+            self.entry_fecha_pago,
+            self.entry_monto_pagado,
+            self.entry_canje_nc,
+        ]
+        for i, campo in enumerate(orden_campos[:-1]):
+            siguiente = orden_campos[i + 1]
+            campo.bind("<Return>", lambda _e, nxt=siguiente: nxt.focus_set())
+        orden_campos[-1].bind("<Return>", lambda _e: self._agregar_o_actualizar_cobranza())
 
+        # Botones del formulario
         frame_form_btns = ctk.CTkFrame(frame_form, fg_color="transparent")
-        frame_form_btns.grid(row=2, column=0, columnspan=4, padx=14, pady=(0, 12), sticky="ew")
+        frame_form_btns.grid(row=6, column=0, columnspan=4, padx=14, pady=(8, 12), sticky="ew")
 
         self.btn_agregar = ctk.CTkButton(
             frame_form_btns,
-            text="+ Agregar pago",
-            width=150,
+            text="+ Agregar cobranza",
+            width=165,
             font=ctk.CTkFont(size=13, weight="bold"),
-            command=self._agregar_o_actualizar_pago,
+            command=self._agregar_o_actualizar_cobranza,
         )
         self.btn_agregar.pack(side="left")
 
@@ -226,7 +295,17 @@ class RegistroPagosApp(ctk.CTk):
             hover_color="#4B5563",
             command=self._cancelar_edicion,
         )
-        # Se muestra solo al editar
+
+        ctk.CTkButton(
+            frame_form_btns,
+            text="Fecha de hoy",
+            width=110,
+            fg_color="transparent",
+            border_width=1,
+            text_color="#1F4E78",
+            hover_color="#E5E7EB",
+            command=self._poner_fecha_hoy,
+        ).pack(side="left", padx=(10, 0))
 
         ctk.CTkButton(
             frame_form_btns,
@@ -237,70 +316,137 @@ class RegistroPagosApp(ctk.CTk):
             text_color="#374151",
             hover_color="#E5E7EB",
             command=self._limpiar_formulario,
-        ).pack(side="left", padx=(10, 0))
+        ).pack(side="left", padx=(8, 0))
 
-        # 3. Tabla de pagos del mes
+        # 3. Panel de tabla: barra de búsqueda + Treeview + totales
         frame_tabla = ctk.CTkFrame(self, corner_radius=10)
-        frame_tabla.grid(row=2, column=0, padx=16, pady=8, sticky="nsew")
+        frame_tabla.grid(row=2, column=0, padx=16, pady=6, sticky="nsew")
         frame_tabla.grid_columnconfigure(0, weight=1)
-        frame_tabla.grid_rowconfigure(0, weight=1)
+        frame_tabla.grid_rowconfigure(1, weight=1)
 
+        # Barra de búsqueda y filtro rápido
+        frame_filtro = ctk.CTkFrame(frame_tabla, fg_color="transparent")
+        frame_filtro.grid(row=0, column=0, columnspan=2, padx=12, pady=(10, 4), sticky="ew")
+        frame_filtro.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(
+            frame_filtro,
+            text="Buscar:",
+            font=ctk.CTkFont(size=12, weight="bold"),
+        ).grid(row=0, column=0, padx=(0, 8), sticky="w")
+
+        self.entry_busqueda = ctk.CTkEntry(
+            frame_filtro,
+            textvariable=self.var_busqueda,
+            placeholder_text="Filtrar por N° Factura, Cliente, Vendedor o Despacho...",
+            height=30,
+        )
+        self.entry_busqueda.grid(row=0, column=1, padx=(0, 12), sticky="ew")
+        self.entry_busqueda.bind("<KeyRelease>", lambda _e: self._refrescar_tabla())
+
+        self.chk_pendientes = ctk.CTkCheckBox(
+            frame_filtro,
+            text="Solo con saldo pendiente",
+            variable=self.var_solo_pendientes,
+            command=self._refrescar_tabla,
+            font=ctk.CTkFont(size=12),
+        )
+        self.chk_pendientes.grid(row=0, column=2, sticky="e")
+
+        # Estilo de tabla
         estilo = ttk.Style()
         estilo.theme_use("clam")
         estilo.configure(
-            "Pagos.Treeview",
-            font=("Segoe UI", 10),
-            rowheight=28,
+            "Cobranzas.Treeview",
+            font=("Segoe UI", 9),
+            rowheight=27,
             background="#FFFFFF",
             fieldbackground="#FFFFFF",
             foreground="#111827",
         )
         estilo.configure(
-            "Pagos.Treeview.Heading",
-            font=("Segoe UI", 10, "bold"),
+            "Cobranzas.Treeview.Heading",
+            font=("Segoe UI", 9, "bold"),
             background="#1F4E78",
             foreground="#FFFFFF",
             relief="flat",
         )
-        estilo.map("Pagos.Treeview", background=[("selected", "#DBEAFE")], foreground=[("selected", "#1E3A8A")])
-        estilo.map("Pagos.Treeview.Heading", background=[("active", "#2F5597")])
+        estilo.map(
+            "Cobranzas.Treeview",
+            background=[("selected", "#DBEAFE")],
+            foreground=[("selected", "#1E3A8A")],
+        )
+        estilo.map("Cobranzas.Treeview.Heading", background=[("active", "#2F5597")])
 
-        columnas = ("num", "concepto", "destino", "detalles", "monto")
+        columnas_id = (
+            "num",
+            "nro_factura",
+            "fecha",
+            "cliente",
+            "monto",
+            "plazo_pago",
+            "vencimiento",
+            "fecha_pago",
+            "monto_pagado",
+            "canje_nc",
+            "saldo",
+            "despacho_recepcion",
+            "vendedor",
+        )
+        encabezados = {
+            "num": ("#", 42, "center"),
+            "nro_factura": ("N° Factura", 92, "center"),
+            "fecha": ("Fecha", 88, "center"),
+            "cliente": ("Cliente", 190, "w"),
+            "monto": ("Monto $", 105, "e"),
+            "plazo_pago": ("Plazo Pago", 85, "center"),
+            "vencimiento": ("Vencimiento", 92, "center"),
+            "fecha_pago": ("Pagado el", 92, "center"),
+            "monto_pagado": ("Monto pagado", 105, "e"),
+            "canje_nc": ("Canje o N C", 100, "e"),
+            "saldo": ("Saldo", 105, "e"),
+            "despacho_recepcion": ("Despacho y/o recepción", 185, "w"),
+            "vendedor": ("Vendedor", 125, "w"),
+        }
+
         self.tabla = ttk.Treeview(
             frame_tabla,
-            columns=columnas,
+            columns=columnas_id,
             show="headings",
-            style="Pagos.Treeview",
+            style="Cobranzas.Treeview",
             selectmode="browse",
         )
-        self.tabla.heading("num", text="#")
-        self.tabla.heading("concepto", text="CONCEPTO")
-        self.tabla.heading("destino", text="DESTINO")
-        self.tabla.heading("detalles", text="DETALLES")
-        self.tabla.heading("monto", text="MONTO")
+        for col_id, (texto, ancho, alineacion) in encabezados.items():
+            self.tabla.heading(col_id, text=texto)
+            self.tabla.column(
+                col_id,
+                width=ancho,
+                minwidth=max(40, ancho - 25),
+                anchor=alineacion,
+                stretch=False,
+            )
 
-        self.tabla.column("num", width=45, minwidth=40, anchor="center", stretch=False)
-        self.tabla.column("concepto", width=200, minwidth=120, anchor="w")
-        self.tabla.column("destino", width=200, minwidth=120, anchor="w")
-        self.tabla.column("detalles", width=320, minwidth=160, anchor="w")
-        self.tabla.column("monto", width=130, minwidth=100, anchor="e", stretch=False)
+        # Resaltado visual para facturas vencidas (igual que el amarillo de su Excel)
+        self.tabla.tag_configure("vencida", background="#FEF9C3")
 
-        self.tabla.grid(row=0, column=0, padx=(12, 0), pady=12, sticky="nsew")
+        self.tabla.grid(row=1, column=0, padx=(12, 0), pady=(4, 0), sticky="nsew")
         self.tabla.bind("<Double-1>", lambda _e: self._iniciar_edicion())
 
         scroll_y = ttk.Scrollbar(frame_tabla, orient="vertical", command=self.tabla.yview)
-        self.tabla.configure(yscrollcommand=scroll_y.set)
-        scroll_y.grid(row=0, column=1, padx=(0, 12), pady=12, sticky="ns")
+        scroll_x = ttk.Scrollbar(frame_tabla, orient="horizontal", command=self.tabla.xview)
+        self.tabla.configure(yscrollcommand=scroll_y.set, xscrollcommand=scroll_x.set)
+        scroll_y.grid(row=1, column=1, padx=(0, 12), pady=(4, 0), sticky="ns")
+        scroll_x.grid(row=2, column=0, padx=(12, 0), pady=(0, 8), sticky="ew")
 
-        # Acciones sobre filas + Total
+        # Acciones sobre filas + Totales en vivo
         frame_resumen = ctk.CTkFrame(frame_tabla, fg_color="transparent")
-        frame_resumen.grid(row=1, column=0, columnspan=2, padx=12, pady=(0, 12), sticky="ew")
+        frame_resumen.grid(row=3, column=0, columnspan=2, padx=12, pady=(2, 12), sticky="ew")
         frame_resumen.grid_columnconfigure(2, weight=1)
 
         ctk.CTkButton(
             frame_resumen,
             text="Editar seleccionado",
-            width=145,
+            width=140,
             fg_color="#2563EB",
             hover_color="#1D4ED8",
             command=self._iniciar_edicion,
@@ -309,31 +455,31 @@ class RegistroPagosApp(ctk.CTk):
         ctk.CTkButton(
             frame_resumen,
             text="Eliminar seleccionado",
-            width=155,
+            width=150,
             fg_color="#DC2626",
             hover_color="#B91C1C",
             command=self._eliminar_seleccionado,
         ).grid(row=0, column=1, sticky="w")
 
-        self.lbl_contador = ctk.CTkLabel(
+        self.lbl_totales_detalle = ctk.CTkLabel(
             frame_resumen,
-            text="0 registros",
-            font=ctk.CTkFont(size=13),
-            text_color="#4B5563",
+            text="0 registros  |  Vencidos: $ 0",
+            font=ctk.CTkFont(size=12, weight="bold"),
+            text_color="#B45309",
         )
-        self.lbl_contador.grid(row=0, column=2, padx=16, sticky="e")
+        self.lbl_totales_detalle.grid(row=0, column=2, padx=14, sticky="e")
 
-        self.lbl_total = ctk.CTkLabel(
+        self.lbl_total_saldo = ctk.CTkLabel(
             frame_resumen,
-            text="TOTAL: $ 0.00",
-            font=ctk.CTkFont(size=18, weight="bold"),
+            text="POR COBRAR: $ 0",
+            font=ctk.CTkFont(size=16, weight="bold"),
             text_color="#1F4E78",
         )
-        self.lbl_total.grid(row=0, column=3, sticky="e")
+        self.lbl_total_saldo.grid(row=0, column=3, sticky="e")
 
         # 4. Barra inferior: estado + abrir + guardar en Excel
         frame_bottom = ctk.CTkFrame(self, corner_radius=10)
-        frame_bottom.grid(row=3, column=0, padx=16, pady=(8, 16), sticky="ew")
+        frame_bottom.grid(row=3, column=0, padx=16, pady=(6, 14), sticky="ew")
         frame_bottom.grid_columnconfigure(0, weight=1)
 
         self.lbl_estado = ctk.CTkLabel(
@@ -368,6 +514,29 @@ class RegistroPagosApp(ctk.CTk):
         self.btn_guardar.grid(row=0, column=2, padx=(0, 14), pady=10)
 
     # ------------------------------------------------------------------
+    # Ayudas automáticas del formulario
+    # ------------------------------------------------------------------
+    def _poner_fecha_hoy(self) -> None:
+        hoy = datetime.now().strftime("%d-%m-%Y")
+        self.entry_fecha.delete(0, "end")
+        self.entry_fecha.insert(0, hoy)
+        self._sugerir_vencimiento()
+
+    def _sugerir_vencimiento(self) -> None:
+        sugerido = calcular_vencimiento(
+            self.entry_fecha.get(), self.combo_plazo.get()
+        )
+        if sugerido:
+            self.entry_vencimiento.delete(0, "end")
+            self.entry_vencimiento.insert(0, sugerido)
+
+    def _actualizar_preview_saldo(self) -> None:
+        monto = parsear_monto_opcional(self.entry_monto.get()) or 0.0
+        pagado = parsear_monto_opcional(self.entry_monto_pagado.get()) or 0.0
+        saldo = calcular_saldo(monto, pagado, self.entry_canje_nc.get())
+        self.var_saldo_preview.set(formatear_pesos(saldo))
+
+    # ------------------------------------------------------------------
     # Configuración persistente
     # ------------------------------------------------------------------
     def _cargar_carpeta_config(self) -> Path:
@@ -386,7 +555,11 @@ class RegistroPagosApp(ctk.CTk):
     def _guardar_carpeta_config(self) -> None:
         try:
             CONFIG_PATH.write_text(
-                json.dumps({"carpeta_salida": str(self.carpeta_salida)}, indent=2, ensure_ascii=False),
+                json.dumps(
+                    {"carpeta_salida": str(self.carpeta_salida)},
+                    indent=2,
+                    ensure_ascii=False,
+                ),
                 encoding="utf-8",
             )
         except Exception:
@@ -407,7 +580,6 @@ class RegistroPagosApp(ctk.CTk):
         return obtener_ruta_mensual(self.carpeta_salida, anio, mes_num)
 
     def _confirmar_cambios_pendientes(self, mensaje: str) -> bool:
-        """Devuelve True si se puede continuar (guardando o descartando), False si cancela."""
         if not self.cambios_sin_guardar:
             return True
         respuesta = messagebox.askyesnocancel("Cambios sin guardar", mensaje)
@@ -428,21 +600,21 @@ class RegistroPagosApp(ctk.CTk):
         self.archivo_personalizado = None
         self.mes_actual_nombre = self.var_mes.get()
         self.anio_actual_str = self.var_anio.get()
-        self._cargar_periodo_actual(confirmar_cambios=False)
+        self._cargar_periodo_actual()
 
-    def _cargar_periodo_actual(self, confirmar_cambios: bool = False) -> None:
+    def _cargar_periodo_actual(self) -> None:
         self._cancelar_edicion()
         ruta = self._ruta_archivo_actual()
         try:
-            self.pagos = cargar_pagos_excel(ruta)
+            self.cobranzas = cargar_cobranzas_excel(ruta)
         except Exception as exc:
             messagebox.showerror("Error al leer Excel", f"No se pudo leer el archivo:\n{exc}")
-            self.pagos = []
+            self.cobranzas = []
 
         self.cambios_sin_guardar = False
         self._refrescar_tabla()
         if ruta.exists():
-            self._actualizar_estado(f"Cargado desde Excel: {ruta} ({len(self.pagos)} registros)")
+            self._actualizar_estado(f"Cargado desde Excel: {ruta} ({len(self.cobranzas)} registros)")
         else:
             self._actualizar_estado(f"Nuevo archivo mensual: {ruta} (aún no guardado)")
 
@@ -451,7 +623,7 @@ class RegistroPagosApp(ctk.CTk):
             "Tienes cambios sin guardar.\n¿Deseas guardarlos antes de recargar el Excel?"
         ):
             return
-        self._cargar_periodo_actual(confirmar_cambios=False)
+        self._cargar_periodo_actual()
 
     def _cargar_excel_manual(self) -> None:
         if not self._confirmar_cambios_pendientes(
@@ -460,7 +632,7 @@ class RegistroPagosApp(ctk.CTk):
             return
 
         ruta_str = filedialog.askopenfilename(
-            title="Selecciona un archivo Excel de pagos",
+            title="Selecciona un archivo Excel de cobranzas",
             initialdir=str(self.carpeta_salida if self.carpeta_salida.exists() else Path.home()),
             filetypes=[("Archivos de Excel", "*.xlsx"), ("Todos los archivos", "*.*")],
         )
@@ -489,7 +661,7 @@ class RegistroPagosApp(ctk.CTk):
         else:
             self.archivo_personalizado = ruta
 
-        self._cargar_periodo_actual(confirmar_cambios=False)
+        self._cargar_periodo_actual()
 
     def _seleccionar_carpeta(self) -> None:
         if not self._confirmar_cambios_pendientes(
@@ -506,45 +678,75 @@ class RegistroPagosApp(ctk.CTk):
         self.carpeta_salida = Path(carpeta)
         self.archivo_personalizado = None
         self._guardar_carpeta_config()
-        self._cargar_periodo_actual(confirmar_cambios=False)
+        self._cargar_periodo_actual()
 
     # ------------------------------------------------------------------
-    # CRUD de pagos en memoria
+    # CRUD de cobranzas en memoria
     # ------------------------------------------------------------------
-    def _agregar_o_actualizar_pago(self) -> None:
-        concepto = self.entry_concepto.get().strip()
-        destino = self.entry_destino.get().strip()
-        detalles = self.entry_detalles.get().strip()
-        monto_texto = self.entry_monto.get().strip()
+    def _agregar_o_actualizar_cobranza(self) -> None:
+        nro_factura = self.entry_nro_factura.get().strip()
+        fecha = self.entry_fecha.get().strip()
+        cliente = self.entry_cliente.get().strip()
+        vendedor = self.combo_vendedor.get().strip()
+        plazo_pago = self.combo_plazo.get().strip()
+        vencimiento = self.entry_vencimiento.get().strip()
+        despacho = self.entry_despacho.get().strip()
+        fecha_pago = self.entry_fecha_pago.get().strip()
+        canje_nc = self.entry_canje_nc.get().strip()
 
-        if not concepto:
-            messagebox.showwarning("Campo requerido", "Por favor ingresa el CONCEPTO.")
-            self.entry_concepto.focus_set()
+        if not nro_factura:
+            messagebox.showwarning("Campo requerido", "Por favor ingresa el N° de Factura.")
+            self.entry_nro_factura.focus_set()
             return
-        if not destino:
-            messagebox.showwarning("Campo requerido", "Por favor ingresa el DESTINO.")
-            self.entry_destino.focus_set()
+        if not cliente and fecha.upper() != "NULA":
+            messagebox.showwarning("Campo requerido", "Por favor ingresa el Cliente.")
+            self.entry_cliente.focus_set()
             return
 
+        es_nula = fecha.upper() == "NULA" or cliente.upper() == "NULA"
         try:
-            monto = parsear_monto(monto_texto)
+            monto = parsear_monto_con_signo(
+                self.entry_monto.get(), "Monto $", permitir_vacio=es_nula
+            )
         except ValueError as exc:
             messagebox.showwarning("Monto inválido", str(exc))
             self.entry_monto.focus_set()
             return
 
-        nuevo_pago = Pago(
-            concepto=concepto,
-            destino=destino,
-            detalles=detalles,
+        try:
+            monto_pagado = parsear_monto_con_signo(
+                self.entry_monto_pagado.get(), "Monto pagado", permitir_vacio=True
+            )
+        except ValueError as exc:
+            messagebox.showwarning("Monto pagado inválido", str(exc))
+            self.entry_monto_pagado.focus_set()
+            return
+
+        if not vencimiento and fecha and plazo_pago:
+            vencimiento = calcular_vencimiento(fecha, plazo_pago) or ""
+
+        saldo = calcular_saldo(monto, monto_pagado, canje_nc)
+
+        nueva = Cobranza(
+            nro_factura=nro_factura,
+            fecha=fecha,
+            cliente=cliente,
             monto=monto,
+            plazo_pago=plazo_pago,
+            vencimiento=vencimiento,
+            fecha_pago=fecha_pago,
+            monto_pagado=monto_pagado,
+            canje_nc=canje_nc,
+            saldo=saldo,
+            despacho_recepcion=despacho,
+            vendedor=vendedor,
         )
 
         if self.indice_edicion is not None:
-            self.pagos[self.indice_edicion] = nuevo_pago
+            self.cobranzas[self.indice_edicion] = nueva
             self._cancelar_edicion()
         else:
-            self.pagos.append(nuevo_pago)
+            self.cobranzas.append(nueva)
             self._limpiar_formulario()
 
         self.cambios_sin_guardar = True
@@ -552,32 +754,46 @@ class RegistroPagosApp(ctk.CTk):
         self._actualizar_estado(
             f"Cambios sin guardar — Archivo destino: {self._ruta_archivo_actual().name}"
         )
-        self.entry_concepto.focus_set()
+        self.entry_nro_factura.focus_set()
 
     def _iniciar_edicion(self) -> None:
         seleccion = self.tabla.selection()
         if not seleccion:
-            messagebox.showinfo("Seleccionar fila", "Selecciona un pago de la tabla para editar.")
+            messagebox.showinfo("Seleccionar fila", "Selecciona una cobranza de la tabla para editar.")
             return
 
         idx = int(seleccion[0])
-        pago = self.pagos[idx]
+        item = self.cobranzas[idx]
         self.indice_edicion = idx
 
         self._limpiar_formulario()
-        self.entry_concepto.insert(0, pago.concepto)
-        self.entry_destino.insert(0, pago.destino)
-        self.entry_detalles.insert(0, pago.detalles)
-        self.entry_monto.insert(0, f"{pago.monto:.2f}")
+        self.entry_nro_factura.insert(0, item.nro_factura)
+        self.entry_fecha.insert(0, item.fecha)
+        self.entry_cliente.insert(0, item.cliente)
+        self.combo_vendedor.set(item.vendedor)
+        self.entry_monto.insert(0, str(int(round(item.monto))) if item.monto else "")
+        self.combo_plazo.set(item.plazo_pago)
+        self.entry_vencimiento.insert(0, item.vencimiento)
+        self.entry_despacho.insert(0, item.despacho_recepcion)
+        self.entry_fecha_pago.insert(0, item.fecha_pago)
+        self.entry_monto_pagado.insert(
+            0, str(int(round(item.monto_pagado))) if item.monto_pagado else ""
+        )
+        self.entry_canje_nc.insert(0, item.canje_nc)
+        self._actualizar_preview_saldo()
 
-        self.btn_agregar.configure(text="Actualizar pago", fg_color="#D97706", hover_color="#B45309")
+        self.btn_agregar.configure(
+            text="Actualizar cobranza",
+            fg_color="#D97706",
+            hover_color="#B45309",
+        )
         self.btn_cancelar_edicion.pack(side="left", padx=(8, 0))
-        self.entry_concepto.focus_set()
+        self.entry_nro_factura.focus_set()
 
     def _cancelar_edicion(self) -> None:
         self.indice_edicion = None
         self.btn_agregar.configure(
-            text="+ Agregar pago",
+            text="+ Agregar cobranza",
             fg_color=ctk.ThemeManager.theme["CTkButton"]["fg_color"],
             hover_color=ctk.ThemeManager.theme["CTkButton"]["hover_color"],
         )
@@ -587,21 +803,21 @@ class RegistroPagosApp(ctk.CTk):
     def _eliminar_seleccionado(self) -> None:
         seleccion = self.tabla.selection()
         if not seleccion:
-            messagebox.showinfo("Seleccionar fila", "Selecciona un pago de la tabla para eliminar.")
+            messagebox.showinfo("Seleccionar fila", "Selecciona una cobranza de la tabla para eliminar.")
             return
 
         idx = int(seleccion[0])
-        pago = self.pagos[idx]
+        item = self.cobranzas[idx]
         confirmar = messagebox.askyesno(
-            "Eliminar pago",
-            f"¿Eliminar el pago '{pago.concepto}' ({formatear_moneda(pago.monto)})?",
+            "Eliminar cobranza",
+            f"¿Eliminar la factura N° '{item.nro_factura}' de '{item.cliente}' ({formatear_pesos(item.monto)})?",
         )
         if not confirmar:
             return
 
         if self.indice_edicion == idx:
             self._cancelar_edicion()
-        self.pagos.pop(idx)
+        self.cobranzas.pop(idx)
         self.cambios_sin_guardar = True
         self._refrescar_tabla()
         self._actualizar_estado(
@@ -609,35 +825,87 @@ class RegistroPagosApp(ctk.CTk):
         )
 
     def _limpiar_formulario(self) -> None:
-        self.entry_concepto.delete(0, "end")
-        self.entry_destino.delete(0, "end")
-        self.entry_detalles.delete(0, "end")
-        self.entry_monto.delete(0, "end")
+        for ent in (
+            self.entry_nro_factura,
+            self.entry_fecha,
+            self.entry_cliente,
+            self.entry_monto,
+            self.entry_vencimiento,
+            self.entry_despacho,
+            self.entry_fecha_pago,
+            self.entry_monto_pagado,
+            self.entry_canje_nc,
+        ):
+            ent.delete(0, "end")
+        self.combo_vendedor.set("")
+        self.combo_plazo.set("")
+        self.var_saldo_preview.set("$ 0")
 
     def _refrescar_tabla(self) -> None:
-        for item in self.tabla.get_children():
-            self.tabla.delete(item)
+        for item_id in self.tabla.get_children():
+            self.tabla.delete(item_id)
 
-        total = 0.0
-        for idx, pago in enumerate(self.pagos):
-            total += pago.monto
+        filtro = self.var_busqueda.get().strip().lower()
+        solo_pendientes = self.var_solo_pendientes.get()
+
+        total_por_cobrar = 0.0
+        total_vencidos = 0.0
+        visibles = 0
+
+        for idx, item in enumerate(self.cobranzas):
+            total_por_cobrar += item.saldo
+            vencida = esta_vencida(item)
+            if vencida:
+                total_vencidos += item.saldo
+
+            if solo_pendientes and item.saldo <= 0:
+                continue
+
+            if filtro:
+                texto_buscable = (
+                    f"{item.nro_factura} {item.cliente} {item.vendedor} {item.despacho_recepcion}"
+                ).lower()
+                if filtro not in texto_buscable:
+                    continue
+
+            canje_num = parsear_monto_opcional(item.canje_nc)
+            canje_mostrar = formatear_pesos(canje_num) if canje_num is not None else item.canje_nc
+            pagado_mostrar = formatear_pesos(item.monto_pagado) if item.monto_pagado != 0 else ""
+
+            tags = ("vencida",) if vencida else ()
             self.tabla.insert(
                 "",
                 "end",
                 iid=str(idx),
                 values=(
                     idx + 1,
-                    pago.concepto,
-                    pago.destino,
-                    pago.detalles,
-                    formatear_moneda(pago.monto),
+                    item.nro_factura,
+                    item.fecha,
+                    item.cliente,
+                    formatear_pesos(item.monto),
+                    item.plazo_pago,
+                    item.vencimiento,
+                    item.fecha_pago,
+                    pagado_mostrar,
+                    canje_mostrar,
+                    formatear_pesos(item.saldo),
+                    item.despacho_recepcion,
+                    item.vendedor,
                 ),
+                tags=tags,
             )
+            visibles += 1
 
-        cantidad = len(self.pagos)
-        texto_reg = "1 registro" if cantidad == 1 else f"{cantidad} registros"
-        self.lbl_contador.configure(text=texto_reg)
-        self.lbl_total.configure(text=f"TOTAL: {formatear_moneda(total)}")
+        total_reg = len(self.cobranzas)
+        if visibles == total_reg:
+            texto_reg = "1 registro" if total_reg == 1 else f"{total_reg} registros"
+        else:
+            texto_reg = f"Mostrando {visibles} de {total_reg}"
+
+        self.lbl_totales_detalle.configure(
+            text=f"{texto_reg}  |  Vencidos: {formatear_pesos(total_vencidos)}"
+        )
+        self.lbl_total_saldo.configure(text=f"POR COBRAR: {formatear_pesos(total_por_cobrar)}")
 
     # ------------------------------------------------------------------
     # Guardar / Abrir Excel
@@ -646,7 +914,7 @@ class RegistroPagosApp(ctk.CTk):
         anio, mes_num = self._obtener_periodo()
         ruta = self._ruta_archivo_actual()
         try:
-            guardar_pagos_excel(ruta, self.pagos, anio, mes_num)
+            guardar_cobranzas_excel(ruta, self.cobranzas, anio, mes_num)
         except PermissionError as exc:
             messagebox.showerror("Archivo abierto", str(exc))
             return False
@@ -659,7 +927,7 @@ class RegistroPagosApp(ctk.CTk):
         if mostrar_aviso:
             messagebox.showinfo(
                 "Guardado",
-                f"Los pagos se guardaron en:\n{ruta}",
+                f"Las cobranzas se guardaron en:\n{ruta}",
             )
         return True
 
@@ -693,5 +961,5 @@ class RegistroPagosApp(ctk.CTk):
 
 
 if __name__ == "__main__":
-    app = RegistroPagosApp()
+    app = RegistroCobranzasApp()
     app.mainloop()
